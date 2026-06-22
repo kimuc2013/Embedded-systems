@@ -23,7 +23,7 @@
  * Bluetooth (HC-06, UART, 9600 baud) -- 속도 그래프 전송:
  *   TX = PA04 (A3) = SERCOM0/PAD0  -> HC-06 RXD
  *   RX = PA05 (A4) = SERCOM0/PAD1  <- HC-06 TXD
- *   (LiDAR가 SERCOM2/PA10/PA11(D0/D1)을 쓰므로 BT는 다른 SERCOM을 쓴다)
+ *   (A4=PA05는 PAD1이라 TX 불가, RX 전용. HC-06 RXD는 반드시 A3에 연결)
  *
  * PC debug (Tera Term):
  *   SERCOM5 -> PB22/PB23, 115200 baud
@@ -126,6 +126,14 @@ typedef struct {
 #define TURN_RIGHT_MS           100
 #define TURN_LEFT_MS            100
 #define UTURN_MS                250
+
+/*
+ * 길 찾기 전략: 한쪽 벽 따라가기(wall follower).
+ * 1 = 우수법(오른손, 오른쪽 우선), 0 = 좌수법(왼손, 왼쪽 우선).
+ * 출구가 어느 쪽 벽으로 이어지는지에 따라 둘 중 하나가 출구로 간다.
+ * (대각/특정 방향 출구면 1과 0을 둘 다 시도해서 맞는 쪽을 고른다)
+ */
+#define WALL_FOLLOW_RIGHT       1
 
 #define DECISION_INTERVAL_MS    150
 #define REPORT_INTERVAL_MS      500
@@ -669,7 +677,6 @@ void PORT_setup(void)
 
     /*
      * SERCOM0 UART (Bluetooth HC-06): PA04 = TX(PAD0), PA05 = RX(PAD1).
-     * 다른 핀을 쓰려면 여기 + USART_setup의 SERCOM0 블록만 바꾸면 된다.
      */
     PORT->Group[0].PINCFG[4].reg = 0x41;
     PORT->Group[0].PINCFG[5].reg = 0x41;
@@ -823,8 +830,8 @@ void USART_setup(void)
     /* SERCOM0: HC-06 Bluetooth UART, 9600 baud (TX로 속도 스트림 전송). */
     SERCOM0->USART.CTRLA.bit.MODE = 1;
     SERCOM0->USART.CTRLA.bit.CMODE = 0;
-    SERCOM0->USART.CTRLA.bit.RXPO = 1;     // RX = PAD1 (PA05)
-    SERCOM0->USART.CTRLA.bit.TXPO = 0;     // TX = PAD0 (PA04)
+    SERCOM0->USART.CTRLA.bit.RXPO = 1;     // RX = PAD1 (PA05 / A4)
+    SERCOM0->USART.CTRLA.bit.TXPO = 0;     // TX = PAD0 (PA04 / A3)
     SERCOM0->USART.CTRLB.bit.CHSIZE = 0;
     SERCOM0->USART.CTRLA.bit.DORD = 1;
     SERCOM0->USART.BAUD.reg = BT_BAUD_REG;
@@ -1292,6 +1299,10 @@ void drive_poll(void)
 void drive_decide(uint16_t front, uint16_t right,
                   uint16_t left, uint32_t packets)
 {
+    uint8_t front_clear;
+    uint8_t right_open;
+    uint8_t left_open;
+
     /* 가속도계 영점 보정 전에는 정지 유지. */
     if (!g_drive_enabled) {
         motor_stop();
@@ -1318,19 +1329,39 @@ void drive_decide(uint16_t front, uint16_t right,
         set_drive_state(DRIVE_FORWARD);
     }
 
-    if (is_front_blocked(front)) {
-        if (is_right_open(right)) {
-            start_turn(DRIVE_TURN_RIGHT, TURN_RIGHT_MS, "FRONT -> RIGHT");
-        }
-        else if (is_left_open(left)) {
-            start_turn(DRIVE_TURN_LEFT, TURN_LEFT_MS, "FRONT -> LEFT");
-        }
-        else {
-            start_turn(DRIVE_UTURN, UTURN_MS, "DEAD -> UTURN");
-        }
+    front_clear = !is_front_blocked(front);
+    right_open  = is_right_open(right);
+    left_open   = is_left_open(left);
+
+    /*
+     * 한쪽 벽 따라가기. 우선순위 = 따라가는 쪽 > 직진 > 반대쪽 > U턴.
+     * 핵심: 옆이 열리면 "앞이 뚫려 있어도" 그쪽으로 꺾는다.
+     * 그래서 갈림길에서 옆길을 놓치지 않고, 막다른 길에선 같은 벽을 계속
+     * 따라가므로 함정으로 직진하거나 시작점으로 되돌아오는 루프가 사라진다.
+     */
+#if WALL_FOLLOW_RIGHT
+    if (right_open) {
+        start_turn(DRIVE_TURN_RIGHT, TURN_RIGHT_MS, "WALL -> RIGHT");
         return;
     }
+    if (!front_clear) {
+        if (left_open) start_turn(DRIVE_TURN_LEFT, TURN_LEFT_MS, "WALL -> LEFT");
+        else           start_turn(DRIVE_UTURN, UTURN_MS, "DEAD -> UTURN");
+        return;
+    }
+#else
+    if (left_open) {
+        start_turn(DRIVE_TURN_LEFT, TURN_LEFT_MS, "WALL -> LEFT");
+        return;
+    }
+    if (!front_clear) {
+        if (right_open) start_turn(DRIVE_TURN_RIGHT, TURN_RIGHT_MS, "WALL -> RIGHT");
+        else            start_turn(DRIVE_UTURN, UTURN_MS, "DEAD -> UTURN");
+        return;
+    }
+#endif
 
+    /* 위에서 안 꺾었으면 직진 (앞 여유에 따라 속도 조절). */
     if (front != INF_DISTANCE_CM && front <= FRONT_SLOW_CM) {
         motor_forward(DUTY_LOW);
         g_action_name = "FORWARD LOW";
